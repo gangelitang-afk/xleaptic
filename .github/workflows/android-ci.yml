@@ -1,0 +1,34 @@
+name: Android Debug CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - '.github/workflows/android-ci.yml'
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Test and build Android debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Package debug APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk xleaptic-0.3.1-custom-debug.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-android-custom
+          path: xleaptic-0.3.1-custom-debug.apk
+          if-no-files-found: error
