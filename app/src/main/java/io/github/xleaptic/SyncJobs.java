@@ -10,7 +10,7 @@ import android.util.Log;
 import java.util.concurrent.TimeUnit;
 
 final class SyncJobs {
-    static final int CAPTURE = 120, HEALTH = 121, INTERVALS = 122;
+    static final int CAPTURE = 120, HEALTH = 121, INTERVALS = 122, FEISHU = 123;
     static final String RING = "ring";
     private static final String TAG = "xleaptic.sync";
 
@@ -23,12 +23,15 @@ final class SyncJobs {
             scheduler.cancel(HEALTH);
         if (!matches(scheduler.getPendingJob(INTERVALS), ring) || !settings.enabled(ring, RingStore.INTERVALS))
             scheduler.cancel(INTERVALS);
+        if (!matches(scheduler.getPendingJob(FEISHU), ring) || !settings.enabled(ring, RingStore.FEISHU))
+            scheduler.cancel(FEISHU);
     }
 
     static synchronized void requestExports(Context context, SyncSettings settings, String ring) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (settings.enabled(ring, RingStore.HEALTH)) schedule(context, scheduler, settings, ring, HEALTH, RingStore.HEALTH);
         if (settings.enabled(ring, RingStore.INTERVALS) && !settings.rejectedKey(ring)) schedule(context, scheduler, settings, ring, INTERVALS, RingStore.INTERVALS);
+        if (settings.enabled(ring, RingStore.FEISHU) && !settings.feishuRejected(ring)) schedule(context, scheduler, settings, ring, FEISHU, RingStore.FEISHU);
     }
 
     private static boolean matches(JobInfo pending, String ring) {
@@ -46,7 +49,7 @@ final class SyncJobs {
         else {
             builder.setMinimumLatency(TimeUnit.SECONDS.toMillis(5))
                     .setBackoffCriteria(TimeUnit.MINUTES.toMillis(15), JobInfo.BACKOFF_POLICY_EXPONENTIAL);
-            if (id == INTERVALS) builder.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
+            if (id == INTERVALS || id == FEISHU) builder.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
         }
         try {
             if (scheduler.schedule(builder.build()) == JobScheduler.RESULT_SUCCESS) return;

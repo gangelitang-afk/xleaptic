@@ -21,7 +21,7 @@ final class GestureActions {
         LOUDER("增大媒体音量"), QUIETER("减小媒体音量"), SOUND("让手机响一声"),
         VIBRATE_RING("让戒指震动"), SYNC("同步今天"), LAUNCH("打开指定应用"), BROADCAST("通知自动化应用"),
         SHUTTER("相机快门"), TAP("点按屏幕"), SWIPE_UP("向上滑屏"), SWIPE_DOWN("向下滑屏"),
-        SWIPE_LEFT("向左滑屏"), SWIPE_RIGHT("向右滑屏");
+        SWIPE_LEFT("向左滑屏"), SWIPE_RIGHT("向右滑屏"), VOICE_RECORDER("一键录音（拉起录音机）");
 
         final String label;
         Action(String label) { this.label = label; }
@@ -88,6 +88,17 @@ final class GestureActions {
                     else if (foreground != null) Toast.makeText(context,
                             "请先在系统设置中开启 " + context.getString(R.string.ring_control_label),
                             Toast.LENGTH_SHORT).show();
+                    break;
+                case VOICE_RECORDER:
+                    if (service == null) {
+                        Toast.makeText(context,
+                                "请先在系统设置中开启 " + context.getString(R.string.ring_control_label),
+                                Toast.LENGTH_SHORT).show();
+                        break;
+                    }
+                    Intent rec = arg == null ? null : context.getPackageManager().getLaunchIntentForPackage(arg);
+                    service.launchAndRecord(arg, rec, prefs.getInt(key + ".x", 50), prefs.getInt(key + ".y", 86),
+                            () -> { if (ready) ring.findRing(); });
                     break;
             }
         } catch (RuntimeException e) {

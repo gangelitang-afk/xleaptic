@@ -186,7 +186,8 @@ final class GesturePanel {
             String key = editing + "." + gesture;
             String value = selected.label;
             if (selected == Action.LAUNCH || selected == Action.BROADCAST
-                    || selected == Action.SHUTTER || selected == Action.TAP)
+                    || selected == Action.SHUTTER || selected == Action.TAP
+                    || selected == Action.VOICE_RECORDER)
                 value = preferences.getString(key + ".label", value);
             Button row = ui.button(label(gesture) + "　·　" + value, false, () -> pickAction(gesture));
             rows.addView(row); ui.gap(rows, 4);
@@ -199,7 +200,8 @@ final class GesturePanel {
         editor = new AlertDialog.Builder(activity).setTitle(label(gesture) + "执行的动作")
                 .setSingleChoiceItems(options, action(editing, gesture).ordinal(), (dialog, i) -> {
                     dialog.dismiss();
-                    if (values[i] == Action.LAUNCH || values[i] == Action.SHUTTER) pickApp(gesture, values[i]);
+                    if (values[i] == Action.LAUNCH || values[i] == Action.SHUTTER
+                            || values[i] == Action.VOICE_RECORDER) pickApp(gesture, values[i]);
                     else if (values[i] == Action.TAP) pickPosition(gesture, Action.TAP, null, null);
                     else if (values[i] == Action.BROADCAST) pickAutomation(gesture);
                     else save(gesture, values[i], null, null);
@@ -219,12 +221,20 @@ final class GesturePanel {
     }
     private void pickApp(Gesture gesture, Action selected) {
         boolean camera = selected == Action.SHUTTER;
+        boolean recorder = selected == Action.VOICE_RECORDER;
         Intent intent = camera ? new Intent(MediaStore.ACTION_IMAGE_CAPTURE)
                 : new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
         PackageManager pm = activity.getPackageManager();
         Map<String, String> apps = new LinkedHashMap<>();
         pm.queryIntentActivities(intent, camera ? PackageManager.MATCH_DEFAULT_ONLY : 0).stream()
-                .sorted(new ResolveInfo.DisplayNameComparator(pm)).forEachOrdered(app ->
+                .sorted((a, b) -> {
+                    if (recorder) {
+                        int pa = recorderPriority(a.activityInfo.packageName, a.loadLabel(pm).toString());
+                        int pb = recorderPriority(b.activityInfo.packageName, b.loadLabel(pm).toString());
+                        if (pa != pb) return Integer.compare(pa, pb);
+                    }
+                    return new ResolveInfo.DisplayNameComparator(pm).compare(a, b);
+                }).forEachOrdered(app ->
                         apps.putIfAbsent(app.activityInfo.packageName, app.loadLabel(pm).toString()));
         if (apps.isEmpty()) {
             toast(camera ? "未找到支持系统拍照的相机应用" : "未找到可打开的应用");
@@ -232,33 +242,49 @@ final class GesturePanel {
         }
         String[] packages = apps.keySet().toArray(new String[0]);
         String[] names = apps.values().toArray(new String[0]);
-        editor = new AlertDialog.Builder(activity).setTitle(camera ? "选择相机应用" : "选择要打开的应用")
+        String title = camera ? "选择相机应用" : recorder ? "选择录音机应用（推荐自带录音机）" : "选择要打开的应用";
+        editor = new AlertDialog.Builder(activity).setTitle(title)
                 .setItems(names, (dialog, i) -> {
-                    if (camera) pickPosition(gesture, selected, packages[i], names[i]);
+                    if (camera || recorder) pickPosition(gesture, selected, packages[i], names[i]);
                     else save(gesture, selected, packages[i], "打开 " + names[i]);
                 })
                 .setNegativeButton("取消", null).show();
     }
 
-    private void pickPosition(Gesture gesture, Action selected, String cameraPackage, String cameraName) {
+    private static int recorderPriority(String pkg, String name) {
+        String p = pkg == null ? "" : pkg.toLowerCase(Locale.ROOT);
+        String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        if (p.equals("com.coloros.soundrecorder") || p.equals("com.oplus.soundrecorder")
+                || p.equals("com.heytap.soundrecorder")) return 0;
+        if (n.contains("录音") || p.contains("soundrecorder") || p.contains("recorder")) return 1;
+        return 2;
+    }
+
+    private void pickPosition(Gesture gesture, Action selected, String targetPackage, String targetName) {
         String key = editing + "." + gesture;
         boolean sameTarget = action(editing, gesture) == selected
-                && java.util.Objects.equals(cameraPackage, preferences.getString(key + ".argument", null));
+                && java.util.Objects.equals(targetPackage, preferences.getString(key + ".argument", null));
+        boolean recorder = selected == Action.VOICE_RECORDER;
         LinearLayout form = ui.col(); ui.pad(form, 20, 8);
-        form.addView(ui.text("坐标从屏幕左上角起算。请填写 0–100 的整数，按实际使用的屏幕方向校准。"
-                + (cameraPackage == null ? "" : "请先打开 " + cameraName + " 的拍照取景界面，再用戒指点按快门。"),
-                14, Ui.MUTED, false));
+        String hint = targetPackage == null
+                ? "坐标从屏幕左上角起算。请填写 0–100 的整数，按实际使用的屏幕方向校准。"
+                : recorder
+                ? "已优先自动识别「开始录音」按钮，此坐标仅作兜底点按位置（默认 50%, 86% 适配 OPPO 录音机）。"
+                : "坐标从屏幕左上角起算。请填写 0–100 的整数，按实际使用的屏幕方向校准。请先打开 "
+                        + targetName + " 的拍照取景界面，再用戒指点按快门。";
+        form.addView(ui.text(hint, 14, Ui.MUTED, false));
         EditText x = coordinate(form, "横向位置（%）", sameTarget ? preferences.getInt(key + ".x", 50) : 50);
-        EditText y = coordinate(form, "纵向位置（%）", sameTarget ? preferences.getInt(key + ".y", 50) : 50);
+        EditText y = coordinate(form, "纵向位置（%）", sameTarget ? preferences.getInt(key + ".y", recorder ? 86 : 50) : (recorder ? 86 : 50));
         AlertDialog dialog = new AlertDialog.Builder(activity)
-                .setTitle(cameraPackage == null ? "设置点按位置" : "设置快门位置").setView(form)
+                .setTitle(targetPackage == null ? "设置点按位置" : recorder ? "设置一键录音兜底位置" : "设置快门位置").setView(form)
                 .setPositiveButton("保存", null).setNegativeButton("取消", null).show();
         editor = dialog;
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             Integer horizontal = percent(x), vertical = percent(y);
             if (horizontal == null || vertical == null) return;
-            String label = cameraPackage == null ? selected.label : "快门 · " + cameraName;
-            save(gesture, selected, cameraPackage, label + "（" + horizontal + "%，" + vertical + "%）",
+            String label = targetPackage == null ? selected.label
+                    : (recorder ? "一键录音 · " : "快门 · ") + targetName;
+            save(gesture, selected, targetPackage, label + "（" + horizontal + "%，" + vertical + "%）",
                     horizontal, vertical);
             dialog.dismiss();
         });

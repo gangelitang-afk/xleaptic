@@ -56,7 +56,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
     private RingClient.State state = RingClient.State.IDLE;
     private String status = "尚未连接戒指", address = "", deviceName = "", pendingAddress;
-    private boolean devicePage, uploading, closing, awaitingBluetoothResult, resumed, visible;
+    private boolean devicePage, uploading, feishuUploading, closing, awaitingBluetoothResult, resumed, visible;
     private int battery = -1, days;
     private LocalDate date = LocalDate.now();
     private DayLog day = new DayLog(date, Collections.emptyList());
@@ -160,7 +160,7 @@ public final class MainActivity extends Activity {
         content.removeAllViews(); nav.removeAllViews(); discoveries = null;
         if (devicePage) showDevice(); else new Dashboard(ui).show(content, day,
                 () -> changeDate(date.minusDays(1)), () -> changeDate(date.plusDays(1)), this::pickDate,
-                () -> page(true), this::health, this::intervals);
+                () -> page(true), this::health, this::intervals, this::feishu);
         ui.gap(content, 18);
         tab("健康记录", false); ui.gap(nav, 8); tab("我的戒指", true);
         scroll.post(() -> scroll.scrollTo(0, scrollY));
@@ -246,6 +246,7 @@ public final class MainActivity extends Activity {
             backgroundStatus("采集", 0);
             if (settings.enabled(address, RingStore.HEALTH)) backgroundStatus("Health Connect", RingStore.HEALTH);
             if (settings.enabled(address, RingStore.INTERVALS)) backgroundStatus("Intervals.icu", RingStore.INTERVALS);
+            if (settings.enabled(address, RingStore.FEISHU)) backgroundStatus("飞书", RingStore.FEISHU);
         }
         ui.gap(content, 6);
         action("后台同步设置", !address.isEmpty(), false,
@@ -260,6 +261,8 @@ public final class MainActivity extends Activity {
         String detail = settings.status(address, target);
         if (target == RingStore.INTERVALS && settings.rejectedKey(address))
             detail = "API key 被拒绝，请重新填写";
+        else if (target == RingStore.FEISHU && settings.feishuRejected(address))
+            detail = "飞书配置被拒绝，请重新填写";
         content.addView(ui.text(label + "  " + detail + stamp, 14, Ui.MUTED, false));
     }
 
@@ -535,6 +538,45 @@ public final class MainActivity extends Activity {
             });
         });
     }
+
+    private void feishu() {
+        if (feishuUploading) { message("正在同步到飞书"); return; }
+        if (address.isEmpty()) { message("请先连接戒指"); return; }
+        if (!runtime.settings.hasFeishuConfig(address)) {
+            message("请先在「我的戒指 → 后台同步设置」中粘贴飞书同步配置 JSON");
+            return;
+        }
+        LocalDate requested = date;
+        String ring = address;
+        feishuUploading = true;
+        storage.execute(() -> {
+            try {
+                FeishuSync.Config cfg = runtime.settings.feishuConfig(ring);
+                JSONObject summary = db.feishuSummary(ring, requested);
+                if (!FeishuSync.hasUsefulMetrics(summary)) {
+                    runOnUiThread(() -> { feishuUploading = false; message("当天没有可推送到飞书的体征记录"); });
+                    return;
+                }
+                network.execute(() -> {
+                    String result;
+                    try {
+                        FeishuSync.syncDay(summary, cfg, true, null);
+                        if (requested.equals(LocalDate.now()) && summary.optLong("sleepSecs", 0L) > 0L) {
+                            runtime.settings.markSleepCardSent(ring, requested.toString());
+                        }
+                        result = "已同步 " + requested + " 到飞书并发送体征卡片";
+                    } catch (Exception e) {
+                        result = "飞书推送失败 · " + e.getMessage();
+                    }
+                    String feedback = result;
+                    runOnUiThread(() -> { feishuUploading = false; message(feedback); });
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> { feishuUploading = false; message("读取飞书配置失败 · " + e.getMessage()); });
+            }
+        });
+    }
+
     private void message(String msg) {
         if (!closing) Toast.makeText(this,msg,Toast.LENGTH_LONG).show();
     }

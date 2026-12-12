@@ -43,10 +43,25 @@ final class AutoSyncDialog {
         CheckBox forget = check(activity, panel, "忘记本机保存的 API key", false);
         forget.setEnabled(hasKey);
 
+        CheckBox feishu = check(activity, panel, "自动同步到飞书与电脑", settings.enabled(ring, RingStore.FEISHU));
+        panel.addView(ui.text("写入飞书多维表格（电脑自动同步进晨报）；每天早上首次同步出睡眠数据后自动发 1 张飞书体征卡。配置由 Android Keystore 加密保存。", 13, Ui.MUTED, false));
+        boolean hasFeishu = settings.hasFeishuConfig(ring);
+        EditText feishuJson = new EditText(activity);
+        feishuJson.setSingleLine();
+        feishuJson.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        feishuJson.setSaveEnabled(false);
+        feishuJson.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
+        feishuJson.setHint(hasFeishu ? "输入新飞书同步配置 JSON 以更换" : "粘贴飞书同步配置 JSON");
+        panel.addView(feishuJson);
+        CheckBox forgetFeishu = check(activity, panel, "忘记本机保存的飞书配置", false);
+        forgetFeishu.setEnabled(hasFeishu);
+
         Runnable updateControls = () -> {
             health.setEnabled(local.isChecked() && healthAvailable);
             cloud.setEnabled(local.isChecked() && !forget.isChecked());
             apiKey.setEnabled(cloud.isEnabled() && cloud.isChecked());
+            feishu.setEnabled(local.isChecked() && !forgetFeishu.isChecked());
+            feishuJson.setEnabled(feishu.isEnabled() && feishu.isChecked());
         };
         local.setOnCheckedChangeListener((button, checked) -> updateControls.run());
         cloud.setOnCheckedChangeListener((button, checked) -> updateControls.run());
@@ -54,6 +69,14 @@ final class AutoSyncDialog {
             if (checked) {
                 cloud.setChecked(false);
                 apiKey.setText("");
+            }
+            updateControls.run();
+        });
+        feishu.setOnCheckedChangeListener((button, checked) -> updateControls.run());
+        forgetFeishu.setOnCheckedChangeListener((button, checked) -> {
+            if (checked) {
+                feishu.setChecked(false);
+                feishuJson.setText("");
             }
             updateControls.run();
         });
@@ -75,19 +98,40 @@ final class AutoSyncDialog {
                 apiKey.setError("请输入用于自动上传的 API key");
                 return;
             }
+            boolean sendFeishu = collect && feishu.isChecked() && !forgetFeishu.isChecked();
+            boolean eraseFeishu = forgetFeishu.isChecked();
+            String rawFeishu = sendFeishu ? feishuJson.getText().toString().trim() : "";
+            if (sendFeishu && !hasFeishu && rawFeishu.isEmpty()) {
+                feishuJson.setError("请粘贴飞书同步配置 JSON");
+                return;
+            }
+            String normalizedFeishu = "";
+            if (sendFeishu && !rawFeishu.isEmpty()) {
+                try {
+                    normalizedFeishu = FeishuSync.Config.parse(rawFeishu).toJsonString();
+                } catch (IllegalArgumentException e) {
+                    feishuJson.setError(e.getMessage());
+                    return;
+                }
+            }
+            final String feishuPayload = normalizedFeishu;
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
             runtime.storage.execute(() -> {
                 try {
                     if (!ring.equals(settings.ring())) throw new IllegalStateException("戒指已切换");
-                    int targets = (sendHealth ? RingStore.HEALTH : 0) | (sendCloud ? RingStore.INTERVALS : 0);
+                    int targets = (sendHealth ? RingStore.HEALTH : 0)
+                            | (sendCloud ? RingStore.INTERVALS : 0)
+                            | (sendFeishu ? RingStore.FEISHU : 0);
                     int newlyEnabled = targets & ~settings.targets(ring);
                     if (newlyEnabled != 0) runtime.db.seed(ring, LocalDate.now(), newlyEnabled);
-                    settings.update(ring, collect, sendHealth, sendCloud, key, eraseKey);
+                    settings.update(ring, collect, sendHealth, sendCloud, key, eraseKey,
+                            sendFeishu, feishuPayload, eraseFeishu);
                     SyncJobs.reconcile(activity, settings);
                     SyncJobs.requestExports(activity, settings, ring);
                     activity.runOnUiThread(() -> {
                         if (activity.isDestroyed()) return;
                         apiKey.setText("");
+                        feishuJson.setText("");
                         dialog.dismiss();
                         updated.run();
                         if (sendHealth) requestHealth(activity);

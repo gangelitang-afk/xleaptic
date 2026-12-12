@@ -50,7 +50,8 @@ public final class SyncJob extends JobService {
             }
             run = new Capture(params, ring);
         } else {
-            int target = params.getJobId() == SyncJobs.HEALTH ? RingStore.HEALTH : RingStore.INTERVALS;
+            int target = params.getJobId() == SyncJobs.HEALTH ? RingStore.HEALTH
+                    : params.getJobId() == SyncJobs.FEISHU ? RingStore.FEISHU : RingStore.INTERVALS;
             if (!runtime.settings.enabled(ring, target)) return false;
             run = new Delivery(params, ring, target);
         }
@@ -221,7 +222,8 @@ public final class SyncJob extends JobService {
             task = (target == RingStore.HEALTH ? runtime.health : runtime.network).submit(() -> {
                 boolean retry = false;
                 try {
-                    if (allowed()) retry = target == RingStore.HEALTH ? deliverHealth() : deliverIntervals();
+                    if (allowed()) retry = target == RingStore.HEALTH ? deliverHealth()
+                            : target == RingStore.FEISHU ? deliverFeishu() : deliverIntervals();
                 } catch (RuntimeException e) {
                     status("后台导出失败（" + e.getClass().getSimpleName() + "）");
                     retry = true;
@@ -350,6 +352,74 @@ public final class SyncJob extends JobService {
             }
             if (rejected != null) status(rejected + "，保留待发送记录");
             else if (done > 0) status("已上传 " + done + " 天的 Intervals.icu 汇总");
+            return false;
+        }
+
+        private boolean deliverFeishu() {
+            String token = runtime.settings.feishuToken(ring);
+            if (token == null || runtime.settings.feishuRejected(ring)) {
+                status("请在后台同步设置中粘贴飞书同步配置 JSON");
+                return false;
+            }
+            FeishuSync.Config config;
+            try {
+                config = runtime.settings.feishuConfig(ring);
+            } catch (GeneralSecurityException | IllegalArgumentException e) {
+                status("无法读取已保存的飞书配置，请重新填写");
+                return false;
+            }
+            Network network = Build.VERSION.SDK_INT >= 28 ? params.getNetwork() : null;
+            String after = "";
+            int done = 0;
+            int cards = 0;
+            String rejected = null;
+            long end = SystemClock.elapsedRealtime() + EXPORT_WINDOW;
+            LocalDate today = LocalDate.now();
+            while (allowed() && token.equals(runtime.settings.feishuToken(ring))) {
+                List<RingStore.Pending> page = runtime.db.pending(ring, target, after, 20);
+                if (page.isEmpty()) break;
+                for (RingStore.Pending pending : page) {
+                    if (!allowed() || !token.equals(runtime.settings.feishuToken(ring))) return false;
+                    if (SystemClock.elapsedRealtime() >= end) return true;
+                    after = pending.day.toString();
+                    try {
+                        JSONObject summary = runtime.db.feishuSummary(ring, pending.day);
+                        if (FeishuSync.hasUsefulMetrics(summary)) {
+                            boolean sendCard = pending.day.equals(today)
+                                    && summary.optLong("sleepSecs", 0L) > 0L
+                                    && !pending.day.toString().equals(runtime.settings.lastSleepCardDay(ring));
+                            if (!allowed() || !token.equals(runtime.settings.feishuToken(ring))) return false;
+                            FeishuSync.syncDay(summary, config, sendCard, network);
+                            if (sendCard) {
+                                runtime.settings.markSleepCardSent(ring, pending.day.toString());
+                                cards++;
+                            }
+                            done++;
+                        }
+                        if (!allowed() || !token.equals(runtime.settings.feishuToken(ring))) return false;
+                        runtime.db.acknowledge(pending);
+                    } catch (FeishuSync.ApiException e) {
+                        if (!token.equals(runtime.settings.feishuToken(ring))) return false;
+                        if (e.isAuthError()) {
+                            runtime.settings.rejectFeishu(ring, token);
+                            status("飞书认证失败，请重新填写配置");
+                            return false;
+                        }
+                        if (e.isRetryable()) {
+                            status(e.getMessage() + "，记录等待重试");
+                            return true;
+                        }
+                        rejected = pending.day + " · " + e.getMessage();
+                    } catch (IOException e) {
+                        status("无法连接飞书接口，记录等待重试");
+                        return true;
+                    } catch (JSONException e) {
+                        rejected = pending.day + " · 无法生成飞书汇总";
+                    }
+                }
+            }
+            if (rejected != null) status(rejected + "，保留待发送记录");
+            else if (done > 0) status("已同步 " + done + " 天至飞书" + (cards > 0 ? "（已发晨间睡眠卡）" : ""));
             return false;
         }
     }

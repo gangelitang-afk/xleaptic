@@ -20,7 +20,7 @@ import java.util.TreeSet;
 import io.github.xleaptic.protocol.Sample;
 
 final class RingStore extends SQLiteOpenHelper {
-    static final int HEALTH = 1, INTERVALS = 2;
+    static final int HEALTH = 1, INTERVALS = 2, FEISHU = 4;
 
     RingStore(Context context) { super(context, "ring.db", null, 2); }
 
@@ -46,6 +46,7 @@ final class RingStore extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         Set<String> healthDays = new TreeSet<>();
         Set<String> intervalsDays = new TreeSet<>();
+        Set<String> feishuDays = new TreeSet<>();
         List<Long> changedHeart = new ArrayList<>();
         db.beginTransaction();
         try (SQLiteStatement insert = db.compileStatement("INSERT OR REPLACE INTO sample VALUES(?,?,?,?,?,?)")) {
@@ -54,8 +55,10 @@ final class RingStore extends SQLiteOpenHelper {
                         : Instant.ofEpochMilli(s.startMillis).atZone(zone).toLocalDate()).toString();
                 boolean health = (targets & HEALTH) != 0 && exportsToHealth(s.metric);
                 boolean intervals = (targets & INTERVALS) != 0 && exportsToIntervals(s.metric);
-                boolean heart = (targets & INTERVALS) != 0 && Sample.HEART_RATE.equals(s.metric);
-                if (health || intervals || heart) {
+                boolean feishu = (targets & FEISHU) != 0 && exportsToFeishu(s.metric);
+                boolean heart = ((targets & INTERVALS) != 0 || (targets & FEISHU) != 0)
+                        && Sample.HEART_RATE.equals(s.metric);
+                if (health || intervals || feishu || heart) {
                     String oldDay = null;
                     try (Cursor c = db.rawQuery("SELECT end,value,day FROM sample WHERE ring=? AND metric=? AND start=?",
                             new String[]{ring, s.metric, String.valueOf(s.startMillis)})) {
@@ -64,12 +67,16 @@ final class RingStore extends SQLiteOpenHelper {
                             if (c.getDouble(1) == s.value && day.equals(oldDay)) {
                                 if (c.getLong(0) == s.endMillis) continue;
                                 // The total is sampled at a new time even when the exported count is unchanged.
-                                if (Sample.STEPS_TOTAL.equals(s.metric)) intervals = false;
+                                if (Sample.STEPS_TOTAL.equals(s.metric)) {
+                                    intervals = false;
+                                    feishu = false;
+                                }
                             }
                         }
                     }
                     if (health) markDates(healthDays, oldDay, day);
                     if (intervals) markDates(intervalsDays, oldDay, day);
+                    if (feishu) markDates(feishuDays, oldDay, day);
                     if (heart) changedHeart.add(s.startMillis);
                 }
                 insert.bindString(1, ring);
@@ -83,11 +90,16 @@ final class RingStore extends SQLiteOpenHelper {
             for (long instant : changedHeart) {
                 try (Cursor c = db.rawQuery("SELECT DISTINCT day FROM sample WHERE ring=? AND metric=? AND start<=? AND end>?",
                         new String[]{ring, Sample.SLEEP, String.valueOf(instant), String.valueOf(instant)})) {
-                    while (c.moveToNext()) intervalsDays.add(c.getString(0));
+                    while (c.moveToNext()) {
+                        String sleepDay = c.getString(0);
+                        if ((targets & INTERVALS) != 0) intervalsDays.add(sleepDay);
+                        if ((targets & FEISHU) != 0) feishuDays.add(sleepDay);
+                    }
                 }
             }
             for (String day : healthDays) mark(db, ring, day, HEALTH);
             for (String day : intervalsDays) mark(db, ring, day, INTERVALS);
+            for (String day : feishuDays) mark(db, ring, day, FEISHU);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -107,6 +119,13 @@ final class RingStore extends SQLiteOpenHelper {
     private static boolean exportsToIntervals(String metric) {
         return Sample.HRV.equals(metric) || Sample.STEPS.equals(metric)
                 || Sample.STEPS_TOTAL.equals(metric) || Sample.SLEEP.equals(metric);
+    }
+
+    private static boolean exportsToFeishu(String metric) {
+        return Sample.HEART_RATE.equals(metric) || Sample.HRV.equals(metric)
+                || Sample.SLEEP.equals(metric) || Sample.STEPS.equals(metric)
+                || Sample.STEPS_TOTAL.equals(metric) || Sample.SPO2.equals(metric)
+                || Sample.PRESSURE.equals(metric) || Sample.TEMPERATURE.equals(metric);
     }
 
     private static void mark(SQLiteDatabase db, String ring, String day, int target) {
@@ -130,6 +149,7 @@ final class RingStore extends SQLiteOpenHelper {
                 String day = c.getString(0);
                 if ((targets & HEALTH) != 0) mark(db, ring, day, HEALTH);
                 if ((targets & INTERVALS) != 0) mark(db, ring, day, INTERVALS);
+                if ((targets & FEISHU) != 0) mark(db, ring, day, FEISHU);
             }
             db.setTransactionSuccessful();
         } finally {
@@ -209,6 +229,21 @@ final class RingStore extends SQLiteOpenHelper {
                     heartDuring(sleep.get(0).startMillis, sleep.get(sleep.size() - 1).endMillis, ring));
             db.setTransactionSuccessful();
             return Intervals.wellness(day, sleepHR);
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    JSONObject feishuSummary(String ring, LocalDate date) throws JSONException {
+        SQLiteDatabase db = getReadableDatabase();
+        db.beginTransactionNonExclusive();
+        try {
+            DayLog day = read(ring, date);
+            List<Sample> sleep = day.get(Sample.SLEEP);
+            Double sleepHR = sleep.isEmpty() ? null : day.sleepingHeartRate(
+                    heartDuring(sleep.get(0).startMillis, sleep.get(sleep.size() - 1).endMillis, ring));
+            db.setTransactionSuccessful();
+            return FeishuSync.summary(day, sleepHR, ring);
         } finally {
             db.endTransaction();
         }

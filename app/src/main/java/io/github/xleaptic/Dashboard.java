@@ -26,7 +26,7 @@ final class Dashboard {
     Dashboard(Ui ui) { this.ui = ui; }
 
     void show(LinearLayout p, DayLog day, Runnable previous, Runnable next, Runnable pick,
-              Runnable device, Runnable health, Runnable intervals) {
+              Runnable device, Runnable health, Runnable intervals, Runnable feishu) {
         LinearLayout dates = ui.row();
         Button back = ui.button("‹", false, previous), forward = ui.button("›", false, next);
         back.setContentDescription("前一天"); forward.setContentDescription("后一天");
@@ -66,6 +66,7 @@ final class Dashboard {
         ui.section(p, "导出当天记录");
         p.addView(ui.button("写入 Health Connect", false, health));
         ui.gap(p, 8); p.addView(ui.button("上传至 Intervals.icu", false, intervals));
+        ui.gap(p, 8); p.addView(ui.button("同步并推送到飞书", false, feishu));
     }
 
     private View tile(DayLog day, int i) {
