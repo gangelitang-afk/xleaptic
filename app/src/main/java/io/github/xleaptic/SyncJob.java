@@ -385,7 +385,8 @@ public final class SyncJob extends JobService {
                     try {
                         JSONObject summary = runtime.db.feishuSummary(ring, pending.day);
                         if (FeishuSync.hasUsefulMetrics(summary)) {
-                            boolean sendCard = pending.day.equals(today)
+                            boolean sendCard = config.dailyCard
+                                    && pending.day.equals(today)
                                     && summary.optLong("sleepSecs", 0L) > 0L
                                     && !pending.day.toString().equals(runtime.settings.lastSleepCardDay(ring));
                             if (!allowed() || !token.equals(runtime.settings.feishuToken(ring))) return false;

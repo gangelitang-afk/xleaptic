@@ -44,7 +44,7 @@ final class AutoSyncDialog {
         forget.setEnabled(hasKey);
 
         CheckBox feishu = check(activity, panel, "自动同步到飞书与电脑", settings.enabled(ring, RingStore.FEISHU));
-        panel.addView(ui.text("写入飞书多维表格（电脑自动同步进晨报）；每天早上首次同步出睡眠数据后自动发 1 张飞书体征卡。配置由 Android Keystore 加密保存。", 13, Ui.MUTED, false));
+        panel.addView(ui.text("写入飞书多维表格（含夜间纯化体征、心率曲线特征与睡眠分段，供健康预警引擎分析）；默认静默同步不刷屏。配置由 Android Keystore 加密保存。", 13, Ui.MUTED, false));
         boolean hasFeishu = settings.hasFeishuConfig(ring);
         EditText feishuJson = new EditText(activity);
         feishuJson.setSingleLine();

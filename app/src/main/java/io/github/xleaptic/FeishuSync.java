@@ -27,6 +27,24 @@ import io.github.xleaptic.protocol.Sample;
 final class FeishuSync {
     private static final String API_BASE = "https://open.feishu.cn/open-apis";
     private static final DateTimeFormatter SYNC_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
+    private static final DateTimeFormatter MINUTE_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT);
+
+    static final class NocturnalSamples {
+        final List<Sample> heartRate;
+        final List<Sample> hrv;
+        final List<Sample> temperature;
+        final List<Sample> spo2;
+        final List<Sample> pressure;
+
+        NocturnalSamples(List<Sample> heartRate, List<Sample> hrv, List<Sample> temperature,
+                         List<Sample> spo2, List<Sample> pressure) {
+            this.heartRate = heartRate;
+            this.hrv = hrv;
+            this.temperature = temperature;
+            this.spo2 = spo2;
+            this.pressure = pressure;
+        }
+    }
 
     static final class Config {
         final String appId;
@@ -34,13 +52,19 @@ final class FeishuSync {
         final String appToken;
         final String tableId;
         final String chatId;
+        final boolean dailyCard;
 
         Config(String appId, String appSecret, String appToken, String tableId, String chatId) {
+            this(appId, appSecret, appToken, tableId, chatId, false);
+        }
+
+        Config(String appId, String appSecret, String appToken, String tableId, String chatId, boolean dailyCard) {
             this.appId = appId;
             this.appSecret = appSecret;
             this.appToken = appToken;
             this.tableId = tableId;
             this.chatId = chatId;
+            this.dailyCard = dailyCard;
         }
 
         static Config parse(String raw) {
@@ -52,11 +76,12 @@ final class FeishuSync {
                 String appToken = obj.optString("app_token", "").trim();
                 String tableId = obj.optString("table_id", "").trim();
                 String chatId = obj.optString("chat_id", "").trim();
+                boolean dailyCard = obj.optBoolean("daily_card", false);
                 if (appId.isEmpty() || appSecret.isEmpty() || appToken.isEmpty()
                         || tableId.isEmpty() || chatId.isEmpty()) {
                     throw new IllegalArgumentException("配置缺少必要字段（app_id / app_secret / app_token / table_id / chat_id）");
                 }
-                return new Config(appId, appSecret, appToken, tableId, chatId);
+                return new Config(appId, appSecret, appToken, tableId, chatId, dailyCard);
             } catch (JSONException e) {
                 throw new IllegalArgumentException("飞书配置 JSON 格式无效");
             }
@@ -64,13 +89,14 @@ final class FeishuSync {
 
         String toJsonString() {
             try {
-                return new JSONObject()
+                JSONObject obj = new JSONObject()
                         .put("app_id", appId)
                         .put("app_secret", appSecret)
                         .put("app_token", appToken)
                         .put("table_id", tableId)
-                        .put("chat_id", chatId)
-                        .toString();
+                        .put("chat_id", chatId);
+                if (dailyCard) obj.put("daily_card", true);
+                return obj.toString();
             } catch (JSONException e) {
                 throw new IllegalStateException(e);
             }
@@ -99,12 +125,23 @@ final class FeishuSync {
     }
 
     static JSONObject summary(DayLog day, Double sleepingHeartRate, String ring) throws JSONException {
-        return summary(day, sleepingHeartRate, ring, Instant.now(), ZoneId.systemDefault());
+        return summary(day, sleepingHeartRate, null, ring, Instant.now(), ZoneId.systemDefault());
+    }
+
+    static JSONObject summary(DayLog day, Double sleepingHeartRate, NocturnalSamples nocturnal, String ring)
+            throws JSONException {
+        return summary(day, sleepingHeartRate, nocturnal, ring, Instant.now(), ZoneId.systemDefault());
     }
 
     static JSONObject summary(DayLog day, Double sleepingHeartRate, String ring,
                               Instant now, ZoneId zone) throws JSONException {
+        return summary(day, sleepingHeartRate, null, ring, now, zone);
+    }
+
+    static JSONObject summary(DayLog day, Double sleepingHeartRate, NocturnalSamples nocturnal, String ring,
+                              Instant now, ZoneId zone) throws JSONException {
         JSONObject obj = new JSONObject();
+        obj.put("schemaVersion", 2);
         obj.put("date", day.date.toString());
         if (ring != null && !ring.isEmpty()) obj.put("ring", ring);
 
@@ -112,38 +149,109 @@ final class FeishuSync {
         if (sleepSecs != null) obj.put("sleepSecs", sleepSecs);
 
         List<Sample> sleep = day.get(Sample.SLEEP);
-        if (!sleep.isEmpty()) {
+        long winStart = 0L;
+        long winEnd = 0L;
+        boolean hasSleepWindow = !sleep.isEmpty();
+        if (hasSleepWindow) {
+            winStart = sleep.get(0).startMillis;
+            winEnd = sleep.get(sleep.size() - 1).endMillis;
+            long spanMs = Math.max(0L, winEnd - winStart);
+            long midMs = winStart + spanMs / 2L;
+            long dayMidnightMs = day.date.atStartOfDay(zone).toInstant().toEpochMilli();
+
+            obj.put("sleepStartMs", winStart);
+            obj.put("sleepEndMs", winEnd);
+            obj.put("sleepStartAt", MINUTE_TIME.format(Instant.ofEpochMilli(winStart).atZone(zone)));
+            obj.put("sleepEndAt", MINUTE_TIME.format(Instant.ofEpochMilli(winEnd).atZone(zone)));
+            obj.put("sleepSpanSecs", spanMs / 1000L);
+            obj.put("sleepMidpointMin", round1((midMs - dayMidnightMs) / 60_000.0));
+            if (sleepSecs != null && spanMs > 0L) {
+                obj.put("sleepMaintEffPct", round1((sleepSecs * 100_000.0) / spanMs));
+            }
+
             long lightMs = 0, deepMs = 0, remMs = 0, awakeMs = 0;
+            long firstHalfDeepMs = 0, secondHalfRemMs = 0;
+            long longestAwakeMs = 0;
+            long currentAwakeRunMs = 0;
+            int awakeEpisodes = 0;
+            int awakenings5m = 0;
+            JSONArray segments = new JSONArray();
+
             for (Sample s : sleep) {
                 long dur = Math.max(0L, s.endMillis - s.startMillis);
-                switch ((int) s.value) {
-                    case 2: lightMs += dur; break;
-                    case 3: deepMs += dur; break;
-                    case 4: remMs += dur; break;
-                    case 5: awakeMs += dur; break;
-                    default: break;
+                int stage = (int) s.value;
+                long offsetMin = Math.round((s.startMillis - winStart) / 60_000.0);
+                long durMin = Math.round(dur / 60_000.0);
+                if (durMin > 0L) {
+                    segments.put(new JSONArray().put(stage).put(offsetMin).put(durMin));
+                }
+                if (stage == 5) {
+                    awakeMs += dur;
+                    if (currentAwakeRunMs == 0L) awakeEpisodes++;
+                    currentAwakeRunMs += dur;
+                    if (currentAwakeRunMs > longestAwakeMs) longestAwakeMs = currentAwakeRunMs;
+                } else {
+                    if (currentAwakeRunMs >= 5 * 60_000L) awakenings5m++;
+                    currentAwakeRunMs = 0L;
+                    switch (stage) {
+                        case 2: lightMs += dur; break;
+                        case 3:
+                            deepMs += dur;
+                            firstHalfDeepMs += overlapMs(s.startMillis, s.endMillis, winStart, midMs);
+                            break;
+                        case 4:
+                            remMs += dur;
+                            secondHalfRemMs += overlapMs(s.startMillis, s.endMillis, midMs, winEnd);
+                            break;
+                        default: break;
+                    }
                 }
             }
+            if (currentAwakeRunMs >= 5 * 60_000L) awakenings5m++;
+
             obj.put("deepSecs", deepMs / 1000L);
             obj.put("lightSecs", lightMs / 1000L);
             obj.put("remSecs", remMs / 1000L);
             obj.put("awakeSecs", awakeMs / 1000L);
+            obj.put("awakeEpisodes", awakeEpisodes);
+            obj.put("awakeningsCount", awakenings5m);
+            obj.put("longestAwakeSecs", longestAwakeMs / 1000L);
+            if (deepMs > 0L) obj.put("firstHalfDeepPct", round1((firstHalfDeepMs * 100.0) / deepMs));
+            if (remMs > 0L) obj.put("secondHalfRemPct", round1((secondHalfRemMs * 100.0) / remMs));
+            obj.put("sleepSegments", segments);
         }
 
-        if (sleepingHeartRate != null) obj.put("sleepHR", Math.round(sleepingHeartRate));
+        if (sleepingHeartRate != null) {
+            obj.put("sleepHR", Math.round(sleepingHeartRate));
+            obj.put("sleepHrAvg", round1(sleepingHeartRate));
+        }
+
+        if (hasSleepWindow && nocturnal != null) {
+            populateNocturnalMetrics(obj, sleep, winStart, winEnd, nocturnal, sleepingHeartRate, zone);
+        }
 
         List<Sample> hr = day.get(Sample.HEART_RATE);
         if (!hr.isEmpty()) {
             double min = Double.MAX_VALUE, max = 0, sum = 0;
+            double daySum = 0;
+            int dayCount = 0;
             for (Sample s : hr) {
                 min = Math.min(min, s.value);
                 max = Math.max(max, s.value);
                 sum += s.value;
+                if (!hasSleepWindow || s.startMillis < winStart || s.startMillis > winEnd) {
+                    daySum += s.value;
+                    dayCount++;
+                }
             }
             obj.put("hrCount", hr.size());
             obj.put("hrMin", Math.round(min));
             obj.put("hrMax", Math.round(max));
             obj.put("hrAvg", round1(sum / hr.size()));
+            if (dayCount > 0) {
+                obj.put("dayHrCount", dayCount);
+                obj.put("dayHrAvg", round1(daySum / dayCount));
+            }
         }
 
         Double hrv = day.mean(Sample.HRV);
@@ -171,6 +279,106 @@ final class FeishuSync {
 
         obj.put("syncedAt", SYNC_TIME.format(now.atZone(zone)));
         return obj;
+    }
+
+    private static void populateNocturnalMetrics(JSONObject obj, List<Sample> sleep, long winStart, long winEnd,
+                                                 NocturnalSamples nocturnal, Double sleepingHeartRate, ZoneId zone)
+            throws JSONException {
+        long spanMs = Math.max(1L, winEnd - winStart);
+
+        if (nocturnal.heartRate != null && !nocturnal.heartRate.isEmpty()) {
+            double min = Double.MAX_VALUE, max = 0, sum = 0;
+            long nadirMs = -1L;
+            int count = 0;
+            int stageIdx = 0;
+            for (Sample h : nocturnal.heartRate) {
+                while (stageIdx < sleep.size() && sleep.get(stageIdx).endMillis <= h.startMillis) stageIdx++;
+                boolean awake = stageIdx < sleep.size()
+                        && sleep.get(stageIdx).startMillis <= h.startMillis
+                        && (int) sleep.get(stageIdx).value == 5;
+                if (awake) continue;
+                count++;
+                sum += h.value;
+                if (h.value < min) {
+                    min = h.value;
+                    nadirMs = h.startMillis;
+                }
+                if (h.value > max) max = h.value;
+            }
+            if (count > 0) {
+                double avg = sleepingHeartRate != null ? sleepingHeartRate : (sum / count);
+                int spikeCount = 0;
+                stageIdx = 0;
+                for (Sample h : nocturnal.heartRate) {
+                    while (stageIdx < sleep.size() && sleep.get(stageIdx).endMillis <= h.startMillis) stageIdx++;
+                    boolean awake = stageIdx < sleep.size()
+                            && sleep.get(stageIdx).startMillis <= h.startMillis
+                            && (int) sleep.get(stageIdx).value == 5;
+                    if (!awake && h.value >= avg + 12.0) spikeCount++;
+                }
+                obj.put("sleepHrCount", count);
+                obj.put("sleepHrMin", Math.round(min));
+                obj.put("sleepHrMax", Math.round(max));
+                obj.put("sleepHrSpikeCount", spikeCount);
+                if (nadirMs >= 0L) {
+                    obj.put("sleepHrNadirAt", MINUTE_TIME.format(Instant.ofEpochMilli(nadirMs).atZone(zone)));
+                    obj.put("sleepHrNadirPct", round1(((nadirMs - winStart) * 100.0) / spanMs));
+                }
+            }
+        }
+
+        if (nocturnal.hrv != null && !nocturnal.hrv.isEmpty()) {
+            double min = Double.MAX_VALUE, max = 0, sum = 0;
+            for (Sample s : nocturnal.hrv) {
+                min = Math.min(min, s.value);
+                max = Math.max(max, s.value);
+                sum += s.value;
+            }
+            obj.put("sleepHrvCount", nocturnal.hrv.size());
+            obj.put("sleepHrvAvg", round1(sum / nocturnal.hrv.size()));
+            obj.put("sleepHrvMin", Math.round(min));
+            obj.put("sleepHrvMax", Math.round(max));
+        }
+
+        if (nocturnal.temperature != null && !nocturnal.temperature.isEmpty()) {
+            double min = Double.MAX_VALUE, max = 0, sum = 0;
+            for (Sample s : nocturnal.temperature) {
+                min = Math.min(min, s.value);
+                max = Math.max(max, s.value);
+                sum += s.value;
+            }
+            obj.put("sleepTempCount", nocturnal.temperature.size());
+            obj.put("sleepTempAvg", round1(sum / nocturnal.temperature.size()));
+            obj.put("sleepTempMin", round1(min));
+            obj.put("sleepTempMax", round1(max));
+        }
+
+        if (nocturnal.spo2 != null && !nocturnal.spo2.isEmpty()) {
+            double min = Double.MAX_VALUE, sum = 0;
+            int lowCount = 0;
+            for (Sample s : nocturnal.spo2) {
+                min = Math.min(min, s.value);
+                sum += s.value;
+                if (s.value <= 92.0) lowCount++;
+            }
+            obj.put("sleepSpo2Count", nocturnal.spo2.size());
+            obj.put("sleepSpo2Avg", round1(sum / nocturnal.spo2.size()));
+            obj.put("sleepSpo2Min", Math.round(min));
+            obj.put("sleepSpo2LowCount", lowCount);
+        }
+
+        if (nocturnal.pressure != null && !nocturnal.pressure.isEmpty()) {
+            double sum = 0;
+            for (Sample s : nocturnal.pressure) sum += s.value;
+            obj.put("sleepPressureCount", nocturnal.pressure.size());
+            obj.put("sleepPressureAvg", round1(sum / nocturnal.pressure.size()));
+        }
+    }
+
+    private static long overlapMs(long aStart, long aEnd, long bStart, long bEnd) {
+        long start = Math.max(aStart, bStart);
+        long end = Math.min(aEnd, bEnd);
+        return Math.max(0L, end - start);
     }
 
     static boolean hasUsefulMetrics(JSONObject summary) {

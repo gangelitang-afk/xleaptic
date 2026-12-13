@@ -56,9 +56,14 @@ final class RingStore extends SQLiteOpenHelper {
                 boolean health = (targets & HEALTH) != 0 && exportsToHealth(s.metric);
                 boolean intervals = (targets & INTERVALS) != 0 && exportsToIntervals(s.metric);
                 boolean feishu = (targets & FEISHU) != 0 && exportsToFeishu(s.metric);
-                boolean heart = ((targets & INTERVALS) != 0 || (targets & FEISHU) != 0)
-                        && Sample.HEART_RATE.equals(s.metric);
-                if (health || intervals || feishu || heart) {
+                boolean nocturnalMetric = Sample.HEART_RATE.equals(s.metric)
+                        || Sample.HRV.equals(s.metric)
+                        || Sample.TEMPERATURE.equals(s.metric)
+                        || Sample.SPO2.equals(s.metric)
+                        || Sample.PRESSURE.equals(s.metric);
+                boolean trackSleepOverlap = ((targets & INTERVALS) != 0 && Sample.HEART_RATE.equals(s.metric))
+                        || ((targets & FEISHU) != 0 && nocturnalMetric);
+                if (health || intervals || feishu || trackSleepOverlap) {
                     String oldDay = null;
                     try (Cursor c = db.rawQuery("SELECT end,value,day FROM sample WHERE ring=? AND metric=? AND start=?",
                             new String[]{ring, s.metric, String.valueOf(s.startMillis)})) {
@@ -77,7 +82,7 @@ final class RingStore extends SQLiteOpenHelper {
                     if (health) markDates(healthDays, oldDay, day);
                     if (intervals) markDates(intervalsDays, oldDay, day);
                     if (feishu) markDates(feishuDays, oldDay, day);
-                    if (heart) changedHeart.add(s.startMillis);
+                    if (trackSleepOverlap) changedHeart.add(s.startMillis);
                 }
                 insert.bindString(1, ring);
                 insert.bindString(2, s.metric);
@@ -240,21 +245,38 @@ final class RingStore extends SQLiteOpenHelper {
         try {
             DayLog day = read(ring, date);
             List<Sample> sleep = day.get(Sample.SLEEP);
-            Double sleepHR = sleep.isEmpty() ? null : day.sleepingHeartRate(
-                    heartDuring(sleep.get(0).startMillis, sleep.get(sleep.size() - 1).endMillis, ring));
+            FeishuSync.NocturnalSamples nocturnal = null;
+            Double sleepHR = null;
+            if (!sleep.isEmpty()) {
+                long winStart = sleep.get(0).startMillis;
+                long winEnd = sleep.get(sleep.size() - 1).endMillis;
+                List<Sample> hearts = samplesDuring(Sample.HEART_RATE, winStart, winEnd, ring);
+                sleepHR = day.sleepingHeartRate(hearts);
+                nocturnal = new FeishuSync.NocturnalSamples(
+                        hearts,
+                        samplesDuring(Sample.HRV, winStart, winEnd, ring),
+                        samplesDuring(Sample.TEMPERATURE, winStart, winEnd, ring),
+                        samplesDuring(Sample.SPO2, winStart, winEnd, ring),
+                        samplesDuring(Sample.PRESSURE, winStart, winEnd, ring)
+                );
+            }
             db.setTransactionSuccessful();
-            return FeishuSync.summary(day, sleepHR, ring);
+            return FeishuSync.summary(day, sleepHR, nocturnal, ring);
         } finally {
             db.endTransaction();
         }
     }
 
     List<Sample> heartDuring(long start, long end, String ring) {
+        return samplesDuring(Sample.HEART_RATE, start, end, ring);
+    }
+
+    List<Sample> samplesDuring(String metric, long start, long end, String ring) {
         List<Sample> result = new ArrayList<>();
         try (Cursor c = getReadableDatabase().rawQuery(
-                "SELECT start,value FROM sample WHERE ring=? AND metric=? AND start>=? AND start<? ORDER BY start",
-                new String[]{ring, Sample.HEART_RATE, String.valueOf(start), String.valueOf(end)})) {
-            while (c.moveToNext()) result.add(new Sample(Sample.HEART_RATE, c.getLong(0), c.getLong(0), c.getDouble(1)));
+                "SELECT start,value FROM sample WHERE ring=? AND metric=? AND start>=? AND start<=? ORDER BY start",
+                new String[]{ring, metric, String.valueOf(start), String.valueOf(end)})) {
+            while (c.moveToNext()) result.add(new Sample(metric, c.getLong(0), c.getLong(0), c.getDouble(1)));
         }
         return result;
     }
