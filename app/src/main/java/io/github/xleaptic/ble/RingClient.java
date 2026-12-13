@@ -491,9 +491,9 @@ public final class RingClient {
         }
         tempFrameReceived = false;
         active = queue.poll();
-        if (active != null && !active.serial && active.packet[0] == 72 && todayHasSteps)
-            tempFrameReceived = false;
-        active = queue.poll();
+        if (active != null && !active.serial && active.packet[0] == 72 && todayHasSteps) {
+            active = queue.poll();
+        }
         if (active == null) {
             boolean complete = failures.isEmpty();
             finishBatch(complete ? success : "未完成：" + String.join("、", failures), complete);
