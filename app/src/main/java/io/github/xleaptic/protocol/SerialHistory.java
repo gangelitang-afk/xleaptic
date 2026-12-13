@@ -101,12 +101,12 @@ public final class SerialHistory {
             int next = p + 2 + length;
             if (length < 4 || length % 2 != 0 || next > frame.length)
                 throw new IllegalArgumentException("Invalid sleep day length");
-            LocalDate day = anchor.toLocalDate().minusDays(frame[p] & 255);
+            LocalDate wakeDate = anchor.toLocalDate().minusDays(frame[p] & 255);
             int startMinute = RingProtocol.le16(frame, p + 2);
             int endMinute = RingProtocol.le16(frame, p + 4);
             if (startMinute >= 1440 || endMinute > 1440) throw new IllegalArgumentException("Invalid sleep window");
-            LocalDate wakeDate = endMinute <= startMinute || endMinute == 1440 ? day.plusDays(1) : day;
-            long start = localMillis(day, startMinute, anchor);
+            LocalDate startDate = endMinute <= startMinute ? wakeDate.minusDays(1) : wakeDate;
+            long start = localMillis(startDate, startMinute, anchor);
             for (int s = p + 6; s < next; s += 2) {
                 int stage = frame[s] & 255;
                 if (stage < 2 || stage > 5) stage = 0;

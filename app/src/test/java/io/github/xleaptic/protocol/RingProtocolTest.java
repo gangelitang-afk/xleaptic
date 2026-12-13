@@ -114,8 +114,8 @@ public class RingProtocolTest {
 
     @Test public void sleepAndNapRetainOvernightWakeDateAndStageDurations() {
         for (int action : new int[]{39, 62}) {
-            // 23:55 to 00:05, four minutes deep and six minutes light.
-            byte[] payload = {1, 1, 8, (byte) 0x9b, 5, 5, 0, 3, 4, 2, 6};
+            // 23:55 yesterday to 00:05 today (dayIndex=0 means wakeDate=today).
+            byte[] payload = {1, 0, 8, (byte) 0x9b, 5, 5, 0, 3, 4, 2, 6};
             List<Sample> stages = SerialHistory.decode(RingProtocol.envelope(action, payload), ANCHOR);
             assertEquals(2, stages.size());
             assertSample(stages.get(0), Sample.SLEEP, 1, 1435, 3);
@@ -123,7 +123,39 @@ public class RingProtocolTest {
             assertEquals(6 * 60_000L, stages.get(1).endMillis - stages.get(1).startMillis);
             assertEquals(ANCHOR.toLocalDate(), stages.get(0).wakeDate);
             assertEquals(ANCHOR.toLocalDate(), stages.get(1).wakeDate);
+
+            // dayIndex=1 overnight sleep maps to yesterday's wakeDate (2 days ago 23:55 -> yesterday 00:05).
+            byte[] yesterdayPayload = {1, 1, 8, (byte) 0x9b, 5, 5, 0, 3, 4, 2, 6};
+            List<Sample> prev = SerialHistory.decode(RingProtocol.envelope(action, yesterdayPayload), ANCHOR);
+            assertEquals(2, prev.size());
+            assertSample(prev.get(0), Sample.SLEEP, 2, 1435, 3);
+            assertEquals(ANCHOR.toLocalDate().minusDays(1), prev.get(0).wakeDate);
         }
+    }
+
+    @Test public void decodesCapturedRt08lrOvernightSleepFrame() {
+        ZonedDateTime morning = ZonedDateTime.parse("2026-12-13T08:40:00+08:00[Asia/Shanghai]");
+        byte[] payload = {
+                0x01, 0x00, 0x30, (byte) 0x88, 0x05, (byte) 0xd6, 0x01,
+                0x02, 0x15, 0x03, 0x21, 0x02, 0x14, 0x04, 0x0d, 0x02, 0x18, 0x03, 0x10,
+                0x02, 0x13, 0x04, 0x11, 0x02, 0x0c, 0x03, 0x12, 0x02, 0x18, 0x04, 0x17,
+                0x02, 0x3a, 0x03, 0x09, 0x02, 0x2e, 0x04, 0x15, 0x05, 0x0f, 0x02, 0x32,
+                0x03, 0x0e, 0x02, 0x11, 0x04, 0x12, 0x02, 0x06
+        };
+        List<Sample> stages = SerialHistory.decode(RingProtocol.envelope(39, payload), morning);
+        assertEquals(22, stages.size());
+        long expectedStart = morning.toLocalDate().minusDays(1).atStartOfDay(morning.getZone())
+                .plusMinutes(23 * 60 + 36).toInstant().toEpochMilli();
+        long expectedEnd = morning.toLocalDate().atStartOfDay(morning.getZone())
+                .plusMinutes(7 * 60 + 50).toInstant().toEpochMilli();
+        assertEquals(expectedStart, stages.get(0).startMillis);
+        assertEquals(expectedEnd, stages.get(stages.size() - 1).endMillis);
+        assertEquals(morning.toLocalDate(), stages.get(0).wakeDate);
+        long sleepingSecs = 0;
+        for (Sample s : stages) {
+            if ((int) s.value != 5) sleepingSecs += (s.endMillis - s.startMillis) / 1000L;
+        }
+        assertEquals(479L * 60L, sleepingSecs);
     }
 
     private static void assertSample(Sample sample, String metric, int dayOffset, int minute, double value) {

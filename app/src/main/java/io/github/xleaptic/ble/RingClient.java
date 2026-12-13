@@ -115,7 +115,7 @@ public final class RingClient {
     private final Runnable timeout = this::onTimeout;
     private State state = State.IDLE;
     private Request active;
-    private boolean writeDone, responseDone, todayHasSteps;
+    private boolean writeDone, responseDone, todayHasSteps, tempFrameReceived;
     private ArrayList<Sample> collected;
     private String success;
     private Runnable afterBatch;
@@ -225,6 +225,7 @@ public final class RingClient {
         collected = null;
         failures.clear();
         todayHasSteps = false;
+        tempFrameReceived = false;
         afterBatch = null;
         keepSyncing = null;
         onBatchAborted = null;
@@ -244,7 +245,7 @@ public final class RingClient {
         success = "同步完成";
         enqueue("校准时间", RingProtocol.clock(now), 3000, frame -> true);
         if (link.hasSerial()) {
-            serial("读取睡眠及小睡", 39, days, now);
+            serial("读取睡眠及小睡", 39, Math.max(days, 2), now);
             serial("读取血氧", 42, days, now);
             serial("读取体温", 37, days, now);
         } else {
@@ -291,20 +292,25 @@ public final class RingClient {
         LocalDate first = now.toLocalDate().minusDays(days - 1L);
         long from = first.atStartOfDay(now.getZone()).toInstant().toEpochMilli();
         long until = now.toLocalDate().plusDays(1).atStartOfDay(now.getZone()).toInstant().toEpochMilli();
-        queue.add(new Request(label, true, RingProtocol.serialRequest(action, days), 20000, new Response() {
+        queue.add(new Request(label, true, RingProtocol.serialRequest(action, days), action == 37 ? 8000 : 20000, new Response() {
             boolean mainSeen, napSeen;
 
             @Override public boolean accept(byte[] chunk) {
                 for (byte[] frame : decoder.feed(chunk)) {
                     int code = frame[1] & 255;
                     if (code != action && !(action == 39 && code == 62)) continue;
+                    if (action == 37) tempFrameReceived = true;
                     for (Sample s : SerialHistory.decode(frame, now)) {
                         boolean withinRange = s.wakeDate == null
                                 ? s.startMillis >= from && s.startMillis < until
                                 : !s.wakeDate.isBefore(first) && !s.wakeDate.isAfter(now.toLocalDate());
                         if (withinRange) collected.add(s);
                     }
-                    mainSeen |= code == action;
+                    if (action == 37) {
+                        if (frame.length <= 7 || (frame[6] & 255) == 0) mainSeen = true;
+                    } else {
+                        mainSeen |= code == action;
+                    }
                     napSeen |= code == 62;
                 }
                 return mainSeen && (action != 39 || napSeen);
@@ -483,9 +489,11 @@ public final class RingClient {
             finishBatch("后台采集已停止", false);
             return;
         }
+        tempFrameReceived = false;
         active = queue.poll();
         if (active != null && !active.serial && active.packet[0] == 72 && todayHasSteps)
-            active = queue.poll();
+            tempFrameReceived = false;
+        active = queue.poll();
         if (active == null) {
             boolean complete = failures.isEmpty();
             finishBatch(complete ? success : "未完成：" + String.join("、", failures), complete);
@@ -567,7 +575,9 @@ public final class RingClient {
         if (active == null) return;
         // Never start another Android GATT operation before the previous write has returned.
         if (!writeDone) abort(active.label + "：蓝牙写入超时");
-        // Some firmware applies the clock without sending an acknowledgement.
+        // Some firmware applies the clock without sending an acknowledgement, and action 37 sends one frame per day ending with day 0.
+        else if (active.serial && active.packet.length > 1 && (active.packet[1] & 255) == 37 && tempFrameReceived)
+            finishReply(null);
         else finishReply(!active.serial && active.packet[0] == 1 ? null : "响应超时");
     }
 }
